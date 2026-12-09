@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 ROOT = Path(__file__).resolve().parent
 SEM_VERSAO = "Sem versão"
 FORMATO_ROTEIRO = "suprema-roteiro-v1"
+FORMATO_RESULTADOS = "suprema-resultados-v1"
 
 
 def versao_do_cabecalho(cabecalho):
@@ -58,6 +59,47 @@ def ler_roteiro_para_importar(caminho):
 
 
 STATUS = ("Não executado", "Aprovado", "Reprovado", "Bloqueado")
+
+
+def ler_resultados_para_importar(caminho, versao, nome, codigos):
+    pacote = json.loads(caminho.read_text(encoding="utf-8-sig"))
+    if not isinstance(pacote, dict):
+        raise ValueError("Selecione um arquivo JSON de resultados do Suprema Testes Manuais.")
+    if "formato" in pacote:
+        if pacote["formato"] != FORMATO_RESULTADOS:
+            raise ValueError("Este arquivo não usa o formato de resultados.")
+        if (pacote.get("versao"), pacote.get("nome")) != (versao, nome):
+            raise ValueError("O arquivo pertence a outra versão, solicitação ou requisito.")
+        resultados = pacote.get("resultados")
+    else:
+        if caminho.stem != f"Resultados - {nome}":
+            raise ValueError("O nome do arquivo de resultados precisa corresponder ao roteiro aberto.")
+        resultados = pacote
+    if not isinstance(resultados, dict) or not resultados:
+        raise ValueError("O arquivo não contém resultados para importar.")
+    desconhecidos = resultados.keys() - (set(codigos) | {"_relatorio"})
+    if desconhecidos:
+        raise ValueError(f"O roteiro aberto não contém estes casos: {', '.join(sorted(desconhecidos))}.")
+    for codigo, registro in resultados.items():
+        if not isinstance(registro, dict):
+            raise ValueError(f"Registro inválido em {codigo}.")
+        if codigo == "_relatorio":
+            if not isinstance(registro.get("assinatura", ""), str):
+                raise ValueError("A assinatura do relatório precisa ser texto.")
+            continue
+        if registro.get("status", STATUS[0]) not in STATUS:
+            raise ValueError(f"Situação inválida em {codigo}.")
+        if any(not isinstance(registro.get(campo, ""), str) for campo in ("observado", "notas", "evidencias")):
+            raise ValueError(f"Os campos de observação e evidências precisam ser texto em {codigo}.")
+        achados = registro.get("achados", [])
+        if not isinstance(achados, list) or any(
+            not isinstance(achado, dict)
+            or any(not isinstance(achado.get(campo), str) for campo in ("tipo", "titulo", "descricao"))
+            or not isinstance(achado.get("versao", ""), str)
+            for achado in achados
+        ):
+            raise ValueError(f"Achados inválidos em {codigo}.")
+    return resultados
 
 
 ASSINATURA_PADRAO = "Atenciosamente,\nJonas Arcelino de Macêdo"
@@ -309,6 +351,12 @@ class Aplicativo:
         self.botao_achados.pack(side="left")
         ttk.Button(acoes, text="Importar roteiro…", command=self.importar_roteiro).pack(side="left", padx=6)
         ttk.Button(acoes, text="Exportar roteiro…", command=self.exportar_roteiro).pack(side="left")
+        menu_resultados = ttk.Menubutton(acoes, text="Resultados")
+        opcoes_resultados = tk.Menu(menu_resultados, tearoff=False)
+        opcoes_resultados.add_command(label="Importar resultados…", command=self.importar_resultados)
+        opcoes_resultados.add_command(label="Exportar resultados…", command=self.exportar_resultados)
+        menu_resultados.configure(menu=opcoes_resultados)
+        menu_resultados.pack(side="left", padx=6)
 
         self.lista = tk.Listbox(quadro, width=36, exportselection=False)
         self.lista.grid(row=1, column=0, sticky="ns", padx=(0, 12))
@@ -359,6 +407,93 @@ class Aplicativo:
             seletor.set(escolha)
             candidatos = {chave: valores for chave, valores in candidatos.items() if valores[coluna] == escolha}
         return next(iter(candidatos))
+
+    def exportar_resultados(self):
+        if not self.salvar(atualizar=False):
+            return
+        codigos = {codigo for codigo, _, _ in self.casos}
+        resultados = {codigo: registro for codigo, registro in self.resultados.items()
+                      if codigo in codigos or codigo == "_relatorio"}
+        if not resultados:
+            messagebox.showinfo("Exportar resultados", "Este roteiro ainda está sem resultados gravados.", parent=self.janela)
+            return
+        versao, nome = self.versao_atual, self.roteiro_atual
+        caminho = filedialog.asksaveasfilename(
+            parent=self.janela, title="Exportar resultados", defaultextension=".json",
+            initialfile=f"Resultados compartilhados - {versao} - {nome}.json",
+            filetypes=[("Resultados do Suprema", "*.json")],
+        )
+        if not caminho:
+            return
+        try:
+            destino = Path(caminho)
+            if destino.suffix.lower() != ".json":
+                raise ValueError("Use a extensão .json para exportar os resultados.")
+            if destino.name.lower().startswith("resultados - "):
+                raise ValueError("Use o nome sugerido ou outro nome para o arquivo de compartilhamento.")
+            pacote = {"formato": FORMATO_RESULTADOS, "versao": versao, "nome": nome, "resultados": resultados}
+            destino.write_text(json.dumps(pacote, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError) as erro:
+            messagebox.showerror("Falha ao exportar resultados", str(erro), parent=self.janela)
+
+    def importar_resultados(self):
+        caminho = filedialog.askopenfilename(
+            parent=self.janela, title="Importar resultados", filetypes=[("Resultados do Suprema", "*.json")],
+        )
+        if not caminho:
+            return
+        versao, nome = self.versao_atual, self.roteiro_atual
+        try:
+            importados = ler_resultados_para_importar(
+                Path(caminho), versao, nome, (codigo for codigo, _, _ in self.casos),
+            )
+        except (OSError, ValueError) as erro:
+            messagebox.showerror("Falha ao ler resultados", str(erro), parent=self.janela)
+            return
+        if not self.salvar(atualizar=False):
+            return
+        alterados = {codigo: registro for codigo, registro in importados.items()
+                     if registro != self.resultados.get(codigo)}
+        if not alterados:
+            messagebox.showinfo("Importar resultados", "Os registros do arquivo já estão no roteiro.", parent=self.janela)
+            return
+        conflitos = alterados.keys() & self.resultados.keys()
+        janela = tk.Toplevel(self.janela)
+        janela.title("Importar resultados")
+        janela.transient(self.janela)
+        janela.minsize(520, 285)
+        quadro = ttk.Frame(janela, padding=12)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text=f"Destino  {versao}  |  {nome}").pack(anchor="w", pady=(0, 4))
+        if Path(caminho).stem == f"Resultados - {nome}":
+            ttk.Label(quadro, text="Confirme a versão no destino antes de importar um arquivo local.").pack(anchor="w")
+        linhas = []
+        for codigo, registro in alterados.items():
+            if codigo == "_relatorio":
+                rotulo = "Assinatura do relatório"
+            else:
+                rotulo = f"{codigo} | {registro.get('status', STATUS[0])}"
+            acao = "Substituir registro existente" if codigo in conflitos else "Adicionar registro"
+            linhas.append(f"{rotulo}  |  {acao}")
+        previa = scrolledtext.ScrolledText(quadro, width=58, height=min(len(linhas), 10), wrap="word")
+        previa.insert("1.0", "\n".join(linhas))
+        previa.configure(state="disabled")
+        previa.pack(fill="both", expand=True, pady=8)
+
+        def gravar():
+            if conflitos and not messagebox.askyesno(
+                "Substituir registros",
+                "Substituir os registros existentes indicados na prévia pelos dados do arquivo?",
+                parent=janela,
+            ):
+                return
+            if self.persistir({**self.resultados, **alterados}, janela):
+                janela.destroy()
+                self.mostrar(self.indice)
+
+        ttk.Button(quadro, text="Importar", command=gravar).pack(side="right")
+        ttk.Button(quadro, text="Cancelar", command=janela.destroy).pack(side="right", padx=6)
+        janela.grab_set()
 
     def exportar_roteiro(self):
         versao, nome = self.versao_atual, self.roteiro_atual
