@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 ROOT = Path(__file__).resolve().parent
 SEM_VERSAO = "Sem versão"
+FORMATO_ROTEIRO = "suprema-roteiro-v1"
 
 
 def versao_do_cabecalho(cabecalho):
@@ -36,6 +37,24 @@ def listar_roteiros():
 def filtros_do_roteiro(nome):
     solicitacao, _, requisito = nome.partition(" - ")
     return solicitacao, requisito or "Geral"
+
+
+def ler_roteiro_para_importar(caminho):
+    texto = caminho.read_text(encoding="utf-8-sig")
+    if caminho.suffix.lower() == ".txt":
+        nome = caminho.stem.removeprefix("Casos de Teste - ")
+        primeira_linha = texto.lstrip().partition("\n")[0]
+        return versao_do_cabecalho(primeira_linha), nome, texto
+    if caminho.suffix.lower() != ".json":
+        raise ValueError("Selecione um roteiro em JSON ou TXT.")
+    pacote = json.loads(texto)
+    if not isinstance(pacote, dict) or pacote.get("formato") != FORMATO_ROTEIRO:
+        raise ValueError("Este arquivo JSON não é um roteiro exportado pelo Suprema Testes Manuais.")
+    campos = tuple(pacote.get(campo) for campo in ("versao", "nome", "roteiro"))
+    if not all(isinstance(valor, str) for valor in campos):
+        raise ValueError("O arquivo precisa informar a versão, o nome e o texto do roteiro.")
+    versao, nome, roteiro = campos
+    return versao, nome, roteiro.replace("\r\n", "\n").replace("\r", "\n")
 
 
 STATUS = ("Não executado", "Aprovado", "Reprovado", "Bloqueado")
@@ -288,6 +307,8 @@ class Aplicativo:
         ttk.Button(acoes, text="Exportar TXT", command=self.relatorio_txt).pack(side="left", padx=6)
         self.botao_achados = ttk.Button(acoes, text="Achados do caso…", command=self.editar_achados)
         self.botao_achados.pack(side="left")
+        ttk.Button(acoes, text="Importar roteiro…", command=self.importar_roteiro).pack(side="left", padx=6)
+        ttk.Button(acoes, text="Exportar roteiro…", command=self.exportar_roteiro).pack(side="left")
 
         self.lista = tk.Listbox(quadro, width=36, exportselection=False)
         self.lista.grid(row=1, column=0, sticky="ns", padx=(0, 12))
@@ -338,6 +359,117 @@ class Aplicativo:
             seletor.set(escolha)
             candidatos = {chave: valores for chave, valores in candidatos.items() if valores[coluna] == escolha}
         return next(iter(candidatos))
+
+    def exportar_roteiro(self):
+        versao, nome = self.versao_atual, self.roteiro_atual
+        origem = self.roteiros[versao, nome]
+        caminho = filedialog.asksaveasfilename(
+            parent=self.janela, title="Exportar roteiro", defaultextension=".json",
+            initialfile=f"Roteiro - {versao} - {nome}.json",
+            filetypes=[("Roteiro do Suprema", "*.json")],
+        )
+        if not caminho:
+            return
+        try:
+            destino = Path(caminho)
+            if destino.suffix.lower() != ".json":
+                raise ValueError("Use a extensão .json para exportar o roteiro.")
+            if destino.name.lower().startswith("resultados - "):
+                raise ValueError("Use um nome diferente dos arquivos de resultados.")
+            pacote = {
+                "formato": FORMATO_ROTEIRO,
+                "versao": versao,
+                "nome": nome,
+                "roteiro": origem.read_text(encoding="utf-8-sig"),
+            }
+            destino.write_text(json.dumps(pacote, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError) as erro:
+            messagebox.showerror("Falha ao exportar roteiro", str(erro), parent=self.janela)
+
+    def importar_roteiro(self):
+        caminho = filedialog.askopenfilename(
+            parent=self.janela, title="Importar roteiro",
+            filetypes=[("Roteiros do Suprema", "*.json *.txt"), ("JSON", "*.json"), ("TXT", "*.txt")],
+        )
+        if not caminho:
+            return
+        try:
+            versao, nome, texto = ler_roteiro_para_importar(Path(caminho))
+            _, casos = interpretar_roteiro(texto)
+            codigos = [codigo for codigo, _, _ in casos]
+            if not casos or len(codigos) != len(set(codigos)):
+                raise ValueError("O roteiro precisa ter ao menos um caso e códigos CT únicos (ex.: CT01 — Título).")
+            if any(not corpo for _, _, corpo in casos):
+                raise ValueError("Preencha o conteúdo de todos os casos antes de importar.")
+        except (OSError, ValueError) as erro:
+            messagebox.showerror("Falha ao ler roteiro", str(erro), parent=self.janela)
+            return
+
+        solicitacao, _, requisito = nome.partition(" - ")
+        janela = tk.Toplevel(self.janela)
+        janela.title("Importar roteiro")
+        janela.transient(self.janela)
+        janela.minsize(480, 330)
+        quadro = ttk.Frame(janela, padding=12)
+        quadro.pack(fill="both", expand=True)
+        campos = []
+        for rotulo, valor in (
+            ("Versão do Suprema", versao),
+            ("Solicitação", solicitacao),
+            ("Requisito (opcional)", requisito),
+        ):
+            ttk.Label(quadro, text=rotulo).pack(anchor="w")
+            campo = ttk.Entry(quadro, width=48)
+            campo.insert(0, valor)
+            campo.pack(fill="x", pady=(0, 6))
+            campos.append(campo)
+        ttk.Label(quadro, text=f"Casos encontrados ({len(casos)})").pack(anchor="w")
+        previa = scrolledtext.ScrolledText(quadro, width=52, height=min(len(casos), 8), wrap="word")
+        previa.insert("1.0", "\n".join(titulo for _, titulo, _ in casos))
+        previa.configure(state="disabled")
+        previa.pack(fill="both", expand=True, pady=(0, 8))
+
+        def gravar():
+            versao, solicitacao, requisito = (campo.get().strip() for campo in campos)
+            try:
+                for valor in (versao, solicitacao, requisito):
+                    if re.search(r'[<>:"/\\|?*\x00-\x1f]', valor) or valor.endswith("."):
+                        raise ValueError("Use uma versão, solicitação e requisito sem caracteres inválidos para nomes de arquivo.")
+                if not versao or not solicitacao or " - " in solicitacao:
+                    raise ValueError("Informe a versão e a solicitação. Preencha o requisito no campo próprio.")
+                nome = f"{solicitacao} - {requisito}" if requisito else solicitacao
+                roteiros = listar_roteiros()
+                for existente, nome_existente in roteiros:
+                    if existente.casefold() == versao.casefold():
+                        versao = existente
+                        if tuple(s.casefold() for s in filtros_do_roteiro(nome_existente)) == (
+                            solicitacao.casefold(), (requisito or "Geral").casefold()
+                        ):
+                            raise ValueError("Já existe um roteiro para esta versão, solicitação e requisito.")
+                pasta = ROOT / "Suprema Testes Manuais" / f"Versão {versao}" / f"Solicitação {solicitacao}"
+                destino = pasta / f"Casos de Teste - {nome}.txt"
+                resultados = pasta / f"Resultados - {nome}.json"
+                legado = ROOT / resultados.name
+                if resultados.exists() or (
+                    versao == "8.10a" and legado.exists() and not (ROOT / destino.name).exists()
+                ):
+                    raise ValueError("Já existe um arquivo de resultados para este roteiro.")
+                if not self.salvar(atualizar=False):
+                    return
+                pasta.mkdir(parents=True, exist_ok=True)
+                with destino.open("x", encoding="utf-8-sig") as arquivo:
+                    arquivo.write(texto)
+                self.roteiros = listar_roteiros()
+                self.abrir_roteiro((versao, nome))
+            except (OSError, ValueError) as erro:
+                messagebox.showerror("Falha ao importar roteiro", str(erro), parent=janela)
+                return
+            janela.destroy()
+
+        ttk.Button(quadro, text="Importar", command=gravar).pack(side="right")
+        ttk.Button(quadro, text="Cancelar", command=janela.destroy).pack(side="right", padx=6)
+        janela.grab_set()
+        campos[0].focus_set()
 
     def editar_roteiro(self, novo=False):
         if not self.salvar(atualizar=False):
