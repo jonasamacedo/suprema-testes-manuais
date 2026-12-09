@@ -9,11 +9,35 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 ROOT = Path(__file__).resolve().parent
+SEM_VERSAO = "Sem versão"
+
+
+def versao_do_cabecalho(cabecalho):
+    identificacao = re.match(r"SUPREMA\s+(\d+\.\d+[\w.]*)\b", cabecalho, re.I)
+    return identificacao[1] if identificacao else SEM_VERSAO
+
+
 def listar_roteiros():
     caminhos = list(ROOT.glob("Casos de Teste - *.txt"))
     pasta = ROOT / "Suprema Testes Manuais"
     caminhos.extend(pasta.glob("**/Casos de Teste - *.txt"))
-    return {c.stem.removeprefix("Casos de Teste - "): c for c in sorted(caminhos)}
+    roteiros = {}
+    for caminho in sorted(caminhos):
+        pastas = caminho.relative_to(ROOT).parts[:-1]
+        versao = next((p.removeprefix("Versão ") for p in pastas if p.startswith("Versão ")), None)
+        if not versao:
+            with caminho.open(encoding="utf-8-sig") as arquivo:
+                versao = versao_do_cabecalho(arquivo.readline())
+        nome = caminho.stem.removeprefix("Casos de Teste - ")
+        roteiros[(versao, nome)] = caminho
+    return roteiros
+
+
+def filtros_do_roteiro(nome):
+    solicitacao, _, requisito = nome.partition(" - ")
+    return solicitacao, requisito or "Geral"
+
+
 STATUS = ("Não executado", "Aprovado", "Reprovado", "Bloqueado")
 
 
@@ -49,8 +73,9 @@ def texto_achado(achado):
     return titulo + "\n" + achado["descricao"]
 
 
-def exportar_txt(caminho, nome, casos, resultados):
-    linhas = [f"Resultado da homologação — {nome}", ""]
+def exportar_txt(caminho, nome, casos, resultados, versao=None):
+    identificacao = f"{versao} | {nome}" if versao else nome
+    linhas = [f"Resultado da homologação — {identificacao}", ""]
     for codigo, titulo, roteiro in casos:
         registro = resultados.get(codigo, {})
         linhas += [titulo, f"Resultado: {registro.get('status', STATUS[0])}"]
@@ -61,7 +86,7 @@ def exportar_txt(caminho, nome, casos, resultados):
         ):
             if valor.strip():
                 linhas.append(f"{rotulo}: {valor.strip()}")
-        imagens, outras = evidencias_do_caso(nome, codigo, registro.get("evidencias", ""))
+        imagens, outras = evidencias_do_caso(nome, codigo, registro.get("evidencias", ""), versao)
         if imagens or outras:
             linhas.append("Evidências para anexar:")
             linhas.extend(f"- {imagem.name}" for imagem in imagens)
@@ -132,9 +157,12 @@ def exportar_csv(caminho, casos, resultados):
 IMAGENS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
-def pasta_evidencias(nome, codigo):
+def pasta_evidencias(nome, codigo, versao=None):
     numero, _, requisito = nome.partition(" - ")
-    diretorios = sorted((ROOT / "Suprema Testes Manuais").glob(f"**/Solicitação {numero}"))
+    base = ROOT / "Suprema Testes Manuais"
+    if versao and versao != SEM_VERSAO:
+        base = base / f"Versão {versao}"
+    diretorios = sorted(base.glob(f"**/Solicitação {numero}"))
     for diretorio in diretorios:
         pasta = diretorio / (requisito or "Evidencias") / codigo
         if pasta.is_dir():
@@ -142,9 +170,9 @@ def pasta_evidencias(nome, codigo):
     return None
 
 
-def evidencias_do_caso(nome, codigo, referencias):
+def evidencias_do_caso(nome, codigo, referencias, versao=None):
     caminhos = []
-    pasta = pasta_evidencias(nome, codigo)
+    pasta = pasta_evidencias(nome, codigo, versao)
     if not referencias.strip() and pasta:
         caminhos.append(pasta)
     outras = []
@@ -167,7 +195,7 @@ def evidencias_do_caso(nome, codigo, referencias):
     return imagens, outras
 
 
-def exportar_relatorio(caminho, nome, referencia, casos, resultados):
+def exportar_relatorio(caminho, nome, referencia, casos, resultados, versao=None):
     e = html.escape
     estilos = """
     @page { size: A4; margin: 14mm; }
@@ -188,7 +216,7 @@ def exportar_relatorio(caminho, nome, referencia, casos, resultados):
         '<!doctype html><html lang="pt-BR"><meta charset="utf-8">',
         f'<title>Relatório QA | {e(nome)}</title><style>{estilos}</style><body>',
         '<header><h1>Relatório de testes manuais</h1>',
-        f'<p>Suprema 8.10a · Solicitação {e(nome)}</p>',
+        f'<p>Suprema · {e(versao + " · " if versao else "")}Solicitação {e(nome)}</p>',
         '<button type="button" onclick="window.print()">Imprimir / salvar em PDF</button></header>',
     ]
     resumo = [f"{status}: {sum(resultados.get(c, {}).get('status', STATUS[0]) == status for c, _, _ in casos)}"
@@ -206,7 +234,7 @@ def exportar_relatorio(caminho, nome, referencia, casos, resultados):
         ]:
             if valor.strip():
                 trechos.append(f'<strong>{rotulo}</strong><p class="texto">{e(valor)}</p>')
-        imagens, outras = evidencias_do_caso(nome, codigo, registro.get("evidencias", ""))
+        imagens, outras = evidencias_do_caso(nome, codigo, registro.get("evidencias", ""), versao)
         for numero, imagem in enumerate(imagens, 1):
             dados = base64.b64encode(imagem.read_bytes()).decode("ascii")
             legenda = e(f"{codigo} · Evidência {numero} · {imagem.name}")
@@ -239,14 +267,19 @@ class Aplicativo:
         quadro.rowconfigure(1, weight=1)
         cabecalho = ttk.Frame(quadro)
         cabecalho.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
-        ttk.Label(cabecalho, text="Solicitação e requisito").pack(anchor="w")
         escolhas = ttk.Frame(cabecalho)
         escolhas.pack(anchor="w", pady=(4, 8))
-        self.seletor = ttk.Combobox(escolhas, values=tuple(self.roteiros), state="readonly", width=36)
-        self.seletor.pack(side="left")
-        ttk.Button(escolhas, text="Incluir solicitação e requisito", command=lambda: self.editar_roteiro(novo=True)).pack(side="left", padx=6)
-        ttk.Button(escolhas, text="Editar roteiro", command=self.editar_roteiro).pack(side="left")
-        self.seletor.bind("<<ComboboxSelected>>", self.trocar_roteiro)
+        self.filtros = []
+        for coluna, (rotulo, largura) in enumerate(
+            (("Versão do Suprema", 20), ("Solicitação", 18), ("Requisito", 16))
+        ):
+            ttk.Label(escolhas, text=rotulo).grid(row=0, column=coluna, sticky="w")
+            seletor = ttk.Combobox(escolhas, state="readonly", width=largura)
+            seletor.grid(row=1, column=coluna, sticky="w", padx=(0, 8))
+            seletor.bind("<<ComboboxSelected>>", self.trocar_roteiro)
+            self.filtros.append(seletor)
+        ttk.Button(escolhas, text="Incluir roteiro", command=lambda: self.editar_roteiro(novo=True)).grid(row=1, column=3, padx=(0, 6))
+        ttk.Button(escolhas, text="Editar roteiro", command=self.editar_roteiro).grid(row=1, column=4)
         self.resumo = ttk.Label(cabecalho)
         self.resumo.pack(anchor="w")
         acoes = ttk.Frame(cabecalho)
@@ -272,11 +305,13 @@ class Aplicativo:
         self.campos = {}
         for chave, rotulo, altura in (
             ("observado", "Resultado observado", 3),
-            ("notas", "Observações ou motivo do bloqueio", 3),
+            ("notas", "Observações da execução", 4),
             ("evidencias", "Evidências (um caminho ou link por linha)", 2),
         ):
             ttk.Label(detalhe, text=rotulo).pack(anchor="w")
-            campo = tk.Text(detalhe, wrap="word", height=altura, font=("Segoe UI", 10))
+            if chave == "notas":
+                ttk.Label(detalhe, text="Registre o contexto, as ressalvas ou o motivo do bloqueio.").pack(anchor="w")
+            campo = scrolledtext.ScrolledText(detalhe, wrap="word", height=altura, font=("Segoe UI", 10), undo=True)
             campo.pack(fill="x", pady=(0, 4))
             self.campos[chave] = campo
         ttk.Button(detalhe, text="Anexar imagens…", command=self.anexar_imagens).pack(anchor="w")
@@ -288,12 +323,27 @@ class Aplicativo:
         ttk.Button(botoes, text="Relatório QA", command=self.relatorio).pack(side="right", padx=(6, 0))
         ttk.Button(botoes, text="Exportar CSV", command=self.exportar).pack(side="right")
         janela.protocol("WM_DELETE_WINDOW", self.fechar)
-        self.abrir_roteiro(next(iter(self.roteiros)))
+        self.abrir_roteiro(self.atualizar_filtros())
+
+    def atualizar_filtros(self, chave=None):
+        preferidos = (chave[0], *filtros_do_roteiro(chave[1])) if chave else [
+            seletor.get() for seletor in self.filtros
+        ]
+        candidatos = {chave: (chave[0], *filtros_do_roteiro(chave[1])) for chave in self.roteiros}
+        for coluna, (seletor, preferido) in enumerate(zip(self.filtros, preferidos)):
+            opcoes = sorted({valores[coluna] for valores in candidatos.values()},
+                            key=lambda valor: (valor == SEM_VERSAO, valor.casefold()))
+            escolha = preferido if preferido in opcoes else opcoes[0]
+            seletor.configure(values=opcoes)
+            seletor.set(escolha)
+            candidatos = {chave: valores for chave, valores in candidatos.items() if valores[coluna] == escolha}
+        return next(iter(candidatos))
 
     def editar_roteiro(self, novo=False):
         if not self.salvar(atualizar=False):
             return
         nome_atual = self.roteiro_atual
+        versao_atual = self.versao_atual
         janela = tk.Toplevel(self.janela)
         janela.title("Incluir solicitação e requisito" if novo else "Editar roteiro")
         janela.geometry("760x580")
@@ -303,6 +353,10 @@ class Aplicativo:
         if novo:
             campos = ttk.Frame(quadro)
             campos.pack(fill="x", pady=(0, 6))
+            ttk.Label(campos, text="Versão do Suprema").grid(row=0, column=2, sticky="w", padx=12)
+            versao = ttk.Combobox(campos, values=self.filtros[0]["values"], width=18)
+            versao.set(versao_atual)
+            versao.grid(row=1, column=2, sticky="w", padx=12)
             ttk.Label(campos, text="Nº da solicitação").grid(row=0, column=0, sticky="w")
             solicitacao = ttk.Entry(campos, width=18)
             solicitacao.grid(row=1, column=0, sticky="w", padx=(0, 12))
@@ -321,15 +375,19 @@ class Aplicativo:
                   "Dados: informe a massa e as condições.\n"
                   "Passos:\n1. Descreva a primeira ação.\n"
                   "Esperado: descreva o que deve ser observado.")
-        campo.insert("1.0", modelo if novo else self.roteiros[nome_atual].read_text(encoding="utf-8-sig"))
+        campo.insert("1.0", modelo if novo else self.roteiros[versao_atual, nome_atual].read_text(encoding="utf-8-sig"))
 
         def gravar():
             chave = nome_atual
+            versao_destino = versao_atual
             texto = campo.get("1.0", "end-1c").strip()
             _, casos = interpretar_roteiro(texto)
             ids = [codigo for codigo, _, _ in casos]
             try:
                 if novo:
+                    versao_destino = versao.get().strip()
+                    if versao_destino != SEM_VERSAO and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+[a-zA-Z0-9]*", versao_destino):
+                        raise ValueError("Informe uma versão no formato 8.10a ou selecione Sem versão.")
                     numeros = (solicitacao.get().strip().lstrip("#"), requisito.get().strip())
                     if any(not re.fullmatch(r"[0-9]+", numero) or int(numero) == 0 for numero in numeros):
                         raise ValueError("Informe números positivos para a solicitação e o requisito.")
@@ -341,14 +399,24 @@ class Aplicativo:
                        {rotulo for rotulo, valor in secoes_do_roteiro(corpo) if valor}
                        for _, _, corpo in casos):
                     raise ValueError("Preencha Passos e Esperado em todos os casos.")
-                if novo and any(k.casefold() == chave.casefold() for k in listar_roteiros()):
-                    raise ValueError("Já existe um roteiro com esse nome.")
-                destino = ROOT / f"Casos de Teste - {chave}.txt" if novo else self.roteiros[nome_atual]
+                if novo:
+                    if any((v.casefold(), n.casefold()) == (versao_destino.casefold(), chave.casefold())
+                           for v, n in listar_roteiros()):
+                        raise ValueError("Já existe um roteiro com esse nome nesta versão.")
+                    pasta = (ROOT / "Suprema Testes Manuais" / f"Versão {versao_destino}"
+                             / f"Solicitação {numero_solicitacao}")
+                    pasta.mkdir(parents=True, exist_ok=True)
+                    destino = pasta / f"Casos de Teste - {chave}.txt"
+                else:
+                    destino = self.roteiros[versao_atual, nome_atual]
+                    if destino.parent == ROOT:
+                        versao_destino = versao_do_cabecalho(texto.splitlines()[0])
+                        if versao_destino != versao_atual and (versao_destino, chave) in self.roteiros:
+                            raise ValueError("Já existe um roteiro com esse nome nesta versão.")
                 with destino.open("x" if novo else "w", encoding="utf-8-sig") as arquivo:
                     arquivo.write(texto + "\n")
                 self.roteiros = listar_roteiros()
-                self.seletor.configure(values=tuple(self.roteiros))
-                self.abrir_roteiro(chave)
+                self.abrir_roteiro((versao_destino, chave))
             except (ValueError, OSError) as erro:
                 messagebox.showerror("Falha ao salvar roteiro", str(erro), parent=janela)
                 return
@@ -359,31 +427,39 @@ class Aplicativo:
         if novo:
             solicitacao.focus_set()
 
-    def abrir_roteiro(self, nome):
-        referencia, casos = carregar_roteiro(self.roteiros[nome])
+    def abrir_roteiro(self, chave):
+        versao, nome = chave
+        caminho = self.roteiros[chave]
+        referencia, casos = carregar_roteiro(caminho)
         if not casos:
             raise ValueError(f"Roteiro sem casos: {nome}")
-        arquivo = ROOT / f"Resultados - {nome}.json"
+        arquivo = caminho.with_name(f"Resultados - {nome}.json")
+        legado = ROOT / arquivo.name
+        if (versao == "8.10a" and not arquivo.exists() and legado.exists()
+                and not (ROOT / caminho.name).exists()):
+            arquivo = legado
         resultados = json.loads(arquivo.read_text(encoding="utf-8")) if arquivo.exists() else {}
         self.referencia, self.casos = referencia, casos
         self.arquivo_resultados = arquivo
         self.resultados = resultados
         self.roteiro_atual = nome
-        self.seletor.set(nome)
-        self.janela.title(f"Suprema 8.10a | Testes manuais #{nome}")
+        self.versao_atual = versao
+        self.atualizar_filtros(chave)
+        self.janela.title(f"Suprema | {versao} | Testes manuais #{nome}")
         self.mostrar(0)
 
     def trocar_roteiro(self, _evento):
-        nome = self.seletor.get()
-        if nome == self.roteiro_atual:
+        anterior = self.versao_atual, self.roteiro_atual
+        chave = self.atualizar_filtros()
+        if chave == anterior:
             return
         if self.salvar(atualizar=False):
             try:
-                self.abrir_roteiro(nome)
+                self.abrir_roteiro(chave)
                 return
             except (OSError, ValueError) as erro:
                 messagebox.showerror("Falha ao abrir roteiro", str(erro), parent=self.janela)
-        self.seletor.set(self.roteiro_atual)
+        self.atualizar_filtros(anterior)
 
     def mostrar(self, indice):
         self.indice = indice
@@ -409,6 +485,8 @@ class Aplicativo:
         for chave, campo in self.campos.items():
             campo.delete("1.0", tk.END)
             campo.insert("1.0", registro.get(chave, ""))
+            campo.edit_reset()
+            campo.see("1.0")
         self.resumo.config(text="   |   ".join(
             f"{status}: {sum(self.resultados.get(codigo, {}).get('status', STATUS[0]) == status for codigo, _, _ in self.casos)}"
             for status in STATUS
@@ -489,25 +567,41 @@ class Aplicativo:
         registro = self.resultados.get(codigo, {})
         achados = list(registro.get("achados", []))
         janela = tk.Toplevel(self.janela)
-        janela.title(f"{codigo} | Achados")
-        janela.geometry("760x600")
+        janela.title(f"Achados | {self.roteiro_atual} | {codigo}")
+        janela.geometry("760x640")
+        janela.minsize(580, 450)
         janela.transient(self.janela)
         janela.grab_set()
         quadro = ttk.Frame(janela, padding=12)
         quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text="Achados do caso").pack(anchor="w")
         selecao = ttk.Combobox(quadro, state="readonly")
         selecao.pack(fill="x", pady=(0, 8))
         entradas = {}
         for chave, rotulo in (("tipo", "Tipo"), ("titulo", "Título"), ("versao", "Versão prevista (opcional)")):
             ttk.Label(quadro, text=rotulo).pack(anchor="w")
-            campo = ttk.Combobox(quadro, values=TIPOS_ACHADO, state="readonly") if chave == "tipo" else ttk.Entry(quadro)
+            if chave == "tipo":
+                campo = ttk.Combobox(quadro, values=TIPOS_ACHADO, state="readonly")
+            elif chave == "versao":
+                campo = ttk.Combobox(quadro, values=[v for v in self.filtros[0]["values"] if v != SEM_VERSAO])
+            else:
+                campo = ttk.Entry(quadro)
             campo.pack(fill="x", pady=(0, 5))
             entradas[chave] = campo
-        corpo = scrolledtext.ScrolledText(quadro, wrap="word", height=12)
+        descricao = ttk.Frame(quadro)
+        descricao.pack(fill="x", pady=(4, 4))
+        ttk.Label(descricao, text="Descrição do achado").pack(side="left")
+        corpo = scrolledtext.ScrolledText(quadro, wrap="word", height=12, font=("Segoe UI", 10), undo=True)
         corpo.pack(fill="both", expand=True)
 
+        def ler_formulario():
+            return {**{chave: campo.get().strip() for chave, campo in entradas.items()},
+                    "descricao": corpo.get("1.0", "end-1c").strip()}
+
         def carregar(indice):
-            selecao.configure(values=("Novo achado", *(f"{a['tipo']} — {a['titulo']}" for a in achados)))
+            nonlocal atual, original
+            selecao.configure(values=("Novo achado", *(f"{i}. {a['tipo']} — {a['titulo']}"
+                                                       for i, a in enumerate(achados, 1))))
             selecao.current(indice)
             achado = achados[indice - 1] if indice else {}
             entradas["tipo"].set(achado.get("tipo", TIPOS_ACHADO[0]))
@@ -515,12 +609,38 @@ class Aplicativo:
                 entradas[chave].delete(0, tk.END)
                 entradas[chave].insert(0, achado.get(chave, ""))
             corpo.delete("1.0", tk.END)
-            corpo.insert("1.0", achado.get("descricao", MODELO_ACHADO))
+            corpo.insert("1.0", achado.get("descricao", ""))
+            corpo.edit_reset()
+            atual = indice
+            original = ler_formulario()
+            exportar_botao.state(["!disabled"] if indice else ["disabled"])
+
+        def confirmar_saida():
+            return ler_formulario() == original or messagebox.askyesno(
+                "Alterações pendentes", "Descartar as alterações deste achado?", parent=janela
+            )
+
+        def trocar_achado(_evento):
+            if confirmar_saida():
+                carregar(selecao.current())
+            else:
+                selecao.current(atual)
+
+        def inserir_modelo():
+            if corpo.get("1.0", "end-1c").strip():
+                messagebox.showinfo("Modelo de achado", "Use o modelo em uma descrição vazia.", parent=janela)
+                return
+            corpo.delete("1.0", tk.END)
+            corpo.insert("1.0", MODELO_ACHADO)
+            corpo.mark_set(tk.INSERT, "2.0")
+            corpo.focus_set()
 
         def gravar():
-            achado = {chave: campo.get().strip() for chave, campo in entradas.items()}
-            achado["descricao"] = corpo.get("1.0", "end-1c").strip()
-            if not achado["titulo"] or not achado["descricao"] or achado["descricao"] == MODELO_ACHADO.strip():
+            nonlocal achados
+            achado = ler_formulario()
+            rotulos = set(MODELO_ACHADO.splitlines())
+            if not achado["titulo"] or not any(linha.strip() not in rotulos
+                                                for linha in achado["descricao"].splitlines()):
                 messagebox.showerror("Preencha o achado", "Informe o título e descreva o que foi observado.", parent=janela)
                 return
             indice = selecao.current()
@@ -529,9 +649,10 @@ class Aplicativo:
                 atualizados[indice - 1] = achado
             else:
                 atualizados.append(achado)
-            novos = {**self.resultados, codigo: {**registro, "achados": atualizados}}
+            novos = {**self.resultados, codigo: {**self.resultados.get(codigo, {}), "achados": atualizados}}
             if self.persistir(novos, janela):
-                janela.destroy()
+                achados = atualizados
+                carregar(indice or len(achados))
                 self.mostrar(self.indice)
 
         def exportar_achado():
@@ -545,17 +666,23 @@ class Aplicativo:
             )
             if caminho:
                 try:
-                    texto = f"Solicitação {self.roteiro_atual} | {codigo}\n\n" + texto_achado(achados[indice - 1])
+                    texto = (f"Suprema | {self.versao_atual} | Solicitação {self.roteiro_atual} | {codigo}\n\n"
+                             + texto_achado(achados[indice - 1]))
                     assinatura = assinatura_do_relatorio(self.resultados)
                     Path(caminho).write_text(texto + ("\n\n" + assinatura if assinatura else "") + "\n", encoding="utf-8-sig")
                 except OSError as erro:
                     messagebox.showerror("Falha ao exportar achado", str(erro), parent=janela)
 
-        selecao.bind("<<ComboboxSelected>>", lambda _: carregar(selecao.current()))
+        atual = 0
+        original = {}
+        janela.protocol("WM_DELETE_WINDOW", lambda: janela.destroy() if confirmar_saida() else None)
+        selecao.bind("<<ComboboxSelected>>", trocar_achado)
+        ttk.Button(descricao, text="Inserir modelo", command=inserir_modelo).pack(side="right")
         botoes = ttk.Frame(quadro)
         botoes.pack(fill="x", pady=(8, 0))
         ttk.Button(botoes, text="Salvar achado", command=gravar).pack(side="left")
-        ttk.Button(botoes, text="Exportar achado salvo em TXT", command=exportar_achado).pack(side="left", padx=6)
+        exportar_botao = ttk.Button(botoes, text="Exportar achado salvo em TXT", command=exportar_achado)
+        exportar_botao.pack(side="left", padx=6)
         carregar(1 if achados else 0)
 
     def relatorio_txt(self):
@@ -567,13 +694,13 @@ class Aplicativo:
         )
         if caminho:
             try:
-                exportar_txt(caminho, self.roteiro_atual, self.casos, self.resultados)
+                exportar_txt(caminho, self.roteiro_atual, self.casos, self.resultados, self.versao_atual)
             except OSError as erro:
                 messagebox.showerror("Falha ao exportar TXT", str(erro), parent=self.janela)
 
     def anexar_imagens(self):
         codigo = self.casos[self.indice][0]
-        pasta = pasta_evidencias(self.roteiro_atual, codigo)
+        pasta = pasta_evidencias(self.roteiro_atual, codigo, self.versao_atual)
         arquivos = filedialog.askopenfilenames(
             parent=self.janela, initialdir=pasta or ROOT,
             filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp")],
@@ -597,7 +724,8 @@ class Aplicativo:
         if not arquivo:
             return
         try:
-            exportar_relatorio(arquivo, self.roteiro_atual, self.referencia, self.casos, self.resultados)
+            exportar_relatorio(arquivo, self.roteiro_atual, self.referencia, self.casos,
+                               self.resultados, self.versao_atual)
             os.startfile(arquivo)
         except OSError as erro:
             messagebox.showerror("Falha no relatório QA", str(erro), parent=self.janela)
